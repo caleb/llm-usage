@@ -490,17 +490,8 @@ final class UsageStore: ObservableObject {
                 return
             }
             let decoded = try JSONDecoder().decode(UserInfoResponse.self, from: data)
-            // If no local user_id, adopt the one returned by /user/info so spend scopes to caller,
-            // and persist it so the next launch is scoped from the first poll.
-            if userId == nil, let uid = decoded.user_id {
-                self.userId = uid
-                self.setupUserId = uid
-                try? uid.write(to: userPath, atomically: true, encoding: .utf8)
-                try? FileManager.default.setAttributes(
-                    [.posixPermissions: 0o600], ofItemAtPath: userPath.path
-                )
-                NSLog("LLMUsage auto-discovered user_id %@", uid)
-            }
+            // No auto-adopt: the gateway's /user/info returns a per-key user that covers only a
+            // slice of traffic; without an explicit user_id the app shows full gateway stats.
             budgetMax = decoded.user_info.max_budget
             budgetSpend = decoded.user_info.spend
             budgetDuration = decoded.user_info.budget_duration
