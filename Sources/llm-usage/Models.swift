@@ -47,51 +47,6 @@ struct UserInfoResponse: Codable {
     let user_info: UserInfoPayload
 }
 
-// MARK: - Models (from /models)
-
-struct AvailableModel: Codable, Identifiable, Equatable {
-    let id: String
-    let max_input_tokens: Int?
-    let max_output_tokens: Int?
-}
-
-struct ModelDetail: Codable, Equatable {
-    let model_name: String
-    let input_per_million: Double?
-    let output_per_million: Double?
-    let max_input_tokens: Int?
-    let max_output_tokens: Int?
-    let cache_read_per_million: Double?
-    let cache_creation_per_million: Double?
-}
-
-// /v2/model/info response
-struct ModelInfoResponse: Codable {
-    let data: [ModelInfoRow]
-}
-
-struct ModelInfoRow: Codable {
-    let model_name: String
-    let model_info: ModelInfoFields
-}
-
-struct ModelInfoFields: Codable {
-    let input_cost_per_token: Double?
-    let output_cost_per_token: Double?
-    let max_input_tokens: Int?
-    let max_output_tokens: Int?
-    let cache_creation_input_token_cost: Double?
-    let cache_read_input_token_cost: Double?
-}
-
-struct ModelsAPIResponse: Codable {
-    let data: [AvailableModel]
-}
-
-struct ModelsCache: Codable {
-    let fetched_at: Date
-    let models: [AvailableModel]
-}
 
 extension JSONDecoder {
     static var iso: JSONDecoder {

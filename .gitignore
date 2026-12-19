@@ -3,3 +3,4 @@
 *.zip
 LLMUsage.app/
 .DS_Store
+.pi/

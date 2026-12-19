@@ -119,16 +119,12 @@ struct StatsView: View {
                     .foregroundStyle(.orange)
             }
 
-            if store.activeTab != .models {
-                navHeader
-            }
+            navHeader
 
             if store.activeTab == .overview {
                 overviewTab
-            } else if store.activeTab == .insights {
-                telemetryTab
             } else {
-                modelsTab
+                telemetryTab
             }
 
             Divider().padding(.vertical, 2)
@@ -179,11 +175,6 @@ struct StatsView: View {
         }
     }
 
-    private var usedModelIds: Set<String> {
-        Set(store.topModelsToday.map { $0.name })
-            .union(store.dailyBreakdown.flatMap { $0.breakdown?.models?.keys.map { $0 } ?? [] })
-    }
-
     private var telemetryTab: some View {
         VStack(alignment: .leading, spacing: 6) {
             if store.telemetry.sampleSize > 0 {
@@ -195,209 +186,6 @@ struct StatsView: View {
                     .padding(.vertical, 12)
             }
         }
-    }
-
-    @State private var selectedAgent: String = "all"
-    @State private var inUseOnly: Bool = false
-    @State private var searchText: String = ""
-
-    private var modelsTab: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            syncSection
-
-            Divider().padding(.vertical, 2)
-
-            HStack {
-                Text("Models")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(filteredModels.count) shown")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                Toggle(isOn: $inUseOnly) {
-                    Text("In use only")
-                }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-            }
-
-            TextField("Search models…", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
-
-            HStack {
-                Text("Model")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("In")
-                    .frame(width: 50, alignment: .trailing)
-                Text("Out")
-                    .frame(width: 50, alignment: .trailing)
-                Text("$/1M")
-                    .frame(width: 30, alignment: .trailing)
-            }
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(filteredModels, id: \.id) { m in
-                        modelRow(m, inUse: usedModelIds.contains(m.id))
-                    }
-                    if filteredModels.isEmpty {
-                        Text("No matches")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .padding(.vertical, 4)
-                    }
-                }
-            }
-            .frame(maxHeight: 400)
-        }
-    }
-
-    private var filteredModels: [AvailableModel] {
-        let base = inUseOnly
-            ? store.availableModels.filter { usedModelIds.contains($0.id) }
-            : store.availableModels
-        let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
-        let matched = q.isEmpty
-            ? base
-            : base.filter { $0.id.lowercased().contains(q) }
-        // Priced first, unpriced at the bottom; each group alpha by name.
-        let withPrice = matched
-            .filter { store.modelDetails[$0.id]?.input_per_million != nil ||
-                      store.modelDetails[$0.id]?.output_per_million != nil }
-            .sorted { $0.id < $1.id }
-        let withoutPrice = matched
-            .filter { store.modelDetails[$0.id]?.input_per_million == nil &&
-                      store.modelDetails[$0.id]?.output_per_million == nil }
-            .sorted { $0.id < $1.id }
-        return withPrice + withoutPrice
-    }
-
-    private var syncSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Sync to AI agent")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Menu {
-                    ForEach(syncAgentOptions, id: \.id) { opt in
-                        Button {
-                            selectedAgent = opt.id
-                        } label: {
-                            HStack {
-                                if opt.installed {
-                                    Image(systemName: "checkmark.circle.fill")
-                                } else {
-                                    Image(systemName: "circle.dashed")
-                                }
-                                Text(opt.label)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(syncAgentOptions.first(where: { $0.id == selectedAgent })?.label ?? "Pick agent")
-                            .font(.system(size: 12))
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.secondary.opacity(0.15))
-                    )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-
-                Button("Sync") {
-                    let agents: Set<String> = selectedAgent == "all" ? [] : [selectedAgent]
-                    store.runSync(agents: agents)
-                }
-                .controlSize(.small)
-            }
-
-            if !store.syncStatus.isEmpty {
-                Text(store.syncStatus)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-
-    private var syncAgentOptions: [(id: String, label: String, installed: Bool)] {
-        let opencodePath = ("~/.config/opencode/opencode.json" as NSString).expandingTildeInPath
-        let opencodeAlt = ("~/.config/opencode/opencode.jsonc" as NSString).expandingTildeInPath
-        let opencodeInstalled = FileManager.default.fileExists(atPath: opencodePath) ||
-                               FileManager.default.fileExists(atPath: opencodeAlt)
-        let piInstalled = FileManager.default.fileExists(atPath: ("~/.pi/agent" as NSString).expandingTildeInPath)
-        let codexInstalled = FileManager.default.fileExists(atPath: ("~/.codex/config.toml" as NSString).expandingTildeInPath)
-        let hermesInstalled = FileManager.default.fileExists(atPath: ("~/.hermes/config.yaml" as NSString).expandingTildeInPath)
-
-        func opt(_ id: String, _ installed: Bool) -> (id: String, label: String, installed: Bool) {
-            (id, "\(id) (\(installed ? "installed" : "not found"))", installed)
-        }
-
-        return [
-            ("all", "All installed agents", true),
-            opt("opencode", opencodeInstalled),
-            opt("pi", piInstalled),
-            opt("codex", codexInstalled),
-            opt("hermes", hermesInstalled),
-        ]
-    }
-
-    private func installedAt(_ path: String) -> Bool {
-        FileManager.default.fileExists(atPath: (path as NSString).expandingTildeInPath)
-    }
-
-    private func modelRow(_ m: AvailableModel, inUse: Bool) -> some View {
-        HStack(spacing: 0) {
-            if inUse {
-                Image(systemName: "circle.fill")
-                    .font(.system(size: 6))
-                    .foregroundStyle(.green)
-            } else {
-                Image(systemName: "circle")
-                    .font(.system(size: 6))
-                    .foregroundStyle(.tertiary)
-            }
-            Text(m.id)
-                .lineLimit(1).truncationMode(.middle)
-                .padding(.leading, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let d = store.modelDetails[m.id] {
-                Text(formatCost(d.input_per_million))
-                    .font(.caption2.monospacedDigit())
-                    .frame(width: 50, alignment: .trailing)
-                    .foregroundStyle(.secondary)
-                Text(formatCost(d.output_per_million))
-                    .font(.caption2.monospacedDigit())
-                    .frame(width: 50, alignment: .trailing)
-                    .foregroundStyle(.secondary)
-                Text("$/1M")
-                    .font(.caption2)
-                    .frame(width: 30, alignment: .trailing)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text("—")
-                    .font(.caption2)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .font(.caption2)
-    }
-
-    private func formatCost(_ v: Double?) -> String {
-        guard let v else { return "—" }
-        if v < 0.01 { return String(format: "$%.3f", v) }
-        return String(format: "$%.2f", v)
     }
 
     private func errorBanner(_ err: String) -> some View {
@@ -670,13 +458,13 @@ struct CustomRangeView: View {
                 .font(.headline)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Start (DD/MM/YY)").font(.caption2).foregroundStyle(.secondary)
-                TextField("05/10/26", text: $store.customStartText)
+                Text("Start (MM/DD/YY)").font(.caption2).foregroundStyle(.secondary)
+                TextField("10/05/26", text: $store.customStartText)
                     .textFieldStyle(.roundedBorder)
             }
             VStack(alignment: .leading, spacing: 6) {
-                Text("End (DD/MM/YY)").font(.caption2).foregroundStyle(.secondary)
-                TextField("12/10/26", text: $store.customEndText)
+                Text("End (MM/DD/YY)").font(.caption2).foregroundStyle(.secondary)
+                TextField("10/12/26", text: $store.customEndText)
                     .textFieldStyle(.roundedBorder)
             }
 
