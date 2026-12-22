@@ -87,6 +87,11 @@ struct SetupView: View {
         }
         .padding(14)
         .frame(width: 320)
+        // The MenuBarExtra panel keeps the previous view's size and centers the
+        // content in a transparent area — fill the whole panel with the popover
+        // material so the shadow wraps a solid card, not a hole.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial)
         .onAppear { keyFocused = true }
     }
 }
