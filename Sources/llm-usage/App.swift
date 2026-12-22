@@ -10,7 +10,13 @@ struct LLMUsageApp: App {
         MenuBarExtra {
             MenuContent(store: store)
         } label: {
-            Image(systemName: "chart.bar.fill")
+            HStack(spacing: 4) {
+                Image(systemName: "chart.bar.fill")
+                if !store.needsSetup {
+                    Text(String(format: "$%.2f", store.todaySpend))
+                        .font(.system(size: 12))
+                }
+            }
         }
         .menuBarExtraStyle(.window)
     }
