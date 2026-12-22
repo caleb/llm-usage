@@ -1,5 +1,45 @@
 import Foundation
 
+// MARK: - Date helpers (local tz for the user's clock, UTC for the API)
+
+enum UsageDates {
+    /// Local-timezone ISO calendar — "today" / "this week" follow the user's clock.
+    static let localCal: Calendar = {
+        var c = Calendar(identifier: .iso8601)
+        return c
+    }()
+
+    /// Gateway API takes YYYY-MM-DD in UTC.
+    static let apiDateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "UTC")
+        return f
+    }()
+
+    /// "yyyy-MM-dd" in the user's local time zone.
+    static let localDayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    /// Local ISO week containing `now`: Monday 00:00 ... Sunday 00:00.
+    static func weekRange(now: Date = Date(), cal: Calendar = localCal) -> (Date, Date) {
+        let start = cal.date(from: cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)) ?? now
+        let end = cal.date(byAdding: .day, value: 6, to: start) ?? now
+        return (start, end)
+    }
+
+    /// UTC YYYY-MM-DD query window covering [start, end].
+    /// `end` is a midnight (start of the last day); it's padded to end-of-day so the
+    /// final partial UTC day is included. Server-side totals may then include up to
+    /// one extra UTC day's worth of boundary hours (the API only buckets by UTC day).
+    static func apiWindow(start: Date, end: Date) -> (start: String, end: String) {
+        (apiDateFmt.string(from: start), apiDateFmt.string(from: end.addingTimeInterval(86_399)))
+    }
+}
+
 struct DailyMetrics: Codable {
     let spend: Double
     let prompt_tokens: Int

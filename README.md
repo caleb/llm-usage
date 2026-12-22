@@ -71,15 +71,13 @@ git tag v1.1.0 && git push --tags
 ## Configure
 
 On first launch, the setup screen asks for:
-- **API key** — your gateway API key
+- **API key** — your gateway API key (all usage is scoped to this key)
 - **Gateway URL** — full URL to your LiteLLM instance (e.g. `https://llm-gateway.example.com`)
-- **user_id** — optional, scopes spend to your account only
 
 Saved to mode 600 files in `$HOME`:
 ```bash
 ~/.llm-usage-key       # API key
 ~/.llm-usage-config    # Gateway URL
-~/.llm-usage-user      # user_id (optional)
 ```
 
 ### Auto-detect from `~/.zshrc`

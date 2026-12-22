@@ -30,7 +30,6 @@ final class UsageStore: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var needsSetup: Bool
     @Published var setupKey: String = ""
-    @Published var setupUserId: String = ""
     @Published var setupURL: String = ""
     @Published var detectedFromZshrc: Bool = false
     @Published var rangeStart: Date
@@ -43,41 +42,38 @@ final class UsageStore: ObservableObject {
     @Published var budgetSpend: Double = 0
     @Published var budgetDuration: String?
     @Published var budgetResetsAt: Date?
+    @Published var todayModelSpend: [String: Double] = [:]
     @Published private var lastNotifiedThreshold: Int?
     private var notificationsAuthorized: Bool = false
 
     private var timer: Timer?
     private var apiKey: String?
-    private var userId: String?
     private var baseURL: URL?
 
-    static let isoCal: Calendar = {
-        var c = Calendar(identifier: .iso8601)
-        c.timeZone = TimeZone(identifier: "UTC")!
-        return c
-    }()
-
-    // API expects YYYY-MM-DD in UTC
-    static let apiDateFmt: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = TimeZone(identifier: "UTC")
-        return f
-    }()
-
-    // Display: MM/DD/YY
+    // Display: MM/DD/YY in the user's local time zone
     static let displayFmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM/dd/yy"
-        f.timeZone = TimeZone(identifier: "UTC")
         return f
     }()
 
-    // ISO8601 with timezone
+    // ISO8601 with timezone (API values are UTC "Z")
     static let isoDateFmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
         f.timeZone = TimeZone(identifier: "UTC")
+        return f
+    }()
+
+    // Spend-log timestamps (ISO8601, with/without fractional seconds)
+    static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    static let isoNoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
         return f
     }()
 
@@ -105,24 +101,19 @@ final class UsageStore: ObservableObject {
     @Published var telemetry: Telemetry = Telemetry()
 
     private let keyPath: URL
-    private let userPath: URL
     private let configPath: URL
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.keyPath = home.appendingPathComponent(".llm-usage-key")
-        self.userPath = home.appendingPathComponent(".llm-usage-user")
         self.configPath = home.appendingPathComponent(".llm-usage-config")
 
         let storedKey = Self.readFile(keyPath)
-        let uid = Self.readFile(userPath)
         let storedURL = Self.readFile(configPath)
 
         self.apiKey = storedKey
-        self.userId = uid
         self.baseURL = storedURL.flatMap { URL(string: $0) }
         self.setupKey = storedKey ?? ""
-        self.setupUserId = uid ?? ""
         self.setupURL = storedURL ?? ""
         self.needsSetup = (storedKey == nil)
 
@@ -132,7 +123,7 @@ final class UsageStore: ObservableObject {
             self.detectedFromZshrc = true
         }
 
-        let (s, e) = Self.currentWeekRange()
+        let (s, e) = UsageDates.weekRange()
         self.rangeStart = s
         self.rangeEnd = e
         self.customStartText = Self.displayFmt.string(from: s)
@@ -151,12 +142,13 @@ final class UsageStore: ObservableObject {
         isLoading = true
         async let a: Void = fetchActivity(apiKey: apiKey, baseURL: baseURL)
         async let b: Void = fetchBudget(apiKey: apiKey)
-        _ = await (a, b)
+        async let c: Void = fetchTelemetry(apiKey: apiKey) // "Today" is computed from spend logs
+        _ = await (a, b, c)
         isLoading = false
     }
 
     func refreshInsights() async {
-        guard let apiKey, let baseURL else { return }
+        guard let apiKey else { return }
         isLoading = true
         await fetchTelemetry(apiKey: apiKey)
         isLoading = false
@@ -196,16 +188,9 @@ final class UsageStore: ObservableObject {
         return nil
     }
 
-    static func currentWeekRange(now: Date = Date()) -> (Date, Date) {
-        let cal = isoCal
-        let start = cal.date(from: cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)) ?? now
-        let end = cal.date(byAdding: .day, value: 6, to: start) ?? now
-        return (start, end)
-    }
-
     var isCurrentWeek: Bool {
-        let (s, _) = Self.currentWeekRange()
-        return Self.isoCal.isDate(rangeStart, inSameDayAs: s)
+        let (s, _) = UsageDates.weekRange()
+        return UsageDates.localCal.isDate(rangeStart, inSameDayAs: s)
     }
 
     var rangeLabel: String {
@@ -213,9 +198,9 @@ final class UsageStore: ObservableObject {
     }
 
     func shiftRange(byWeeks weeks: Int) {
-        guard let ns = Self.isoCal.date(byAdding: .weekOfYear, value: weeks, to: rangeStart),
-              let ne = Self.isoCal.date(byAdding: .day, value: 7 * weeks, to: rangeEnd) else { return }
-        let (cwStart, _) = Self.currentWeekRange()
+        guard let ns = UsageDates.localCal.date(byAdding: .weekOfYear, value: weeks, to: rangeStart),
+              let ne = UsageDates.localCal.date(byAdding: .day, value: 7 * weeks, to: rangeEnd) else { return }
+        let (cwStart, _) = UsageDates.weekRange()
         if ns > cwStart { return } // don't allow future
         rangeStart = ns
         rangeEnd = ne
@@ -223,7 +208,7 @@ final class UsageStore: ObservableObject {
     }
 
     func jumpToCurrentWeek() {
-        let (s, e) = Self.currentWeekRange()
+        let (s, e) = UsageDates.weekRange()
         rangeStart = s
         rangeEnd = e
         startPolling()
@@ -246,7 +231,7 @@ final class UsageStore: ObservableObject {
             lastError = "Start must be ≤ end"
             return
         }
-        let (cwStart, _) = Self.currentWeekRange()
+        let (cwStart, _) = UsageDates.weekRange()
         if s > cwStart {
             lastError = "Range can't start in the future"
             return
@@ -273,7 +258,6 @@ final class UsageStore: ObservableObject {
 
     func saveCredentials() {
         let key = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let uid = setupUserId.trimmingCharacters(in: .whitespacesAndNewlines)
         let urlText = setupURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             lastError = "API key is empty"
@@ -289,14 +273,8 @@ final class UsageStore: ObservableObject {
         }
         do {
             try writeSecret(key, to: keyPath)
-            if !uid.isEmpty {
-                try writeSecret(uid, to: userPath)
-            } else {
-                try? FileManager.default.removeItem(at: userPath)
-            }
             try writeSecret(urlText, to: configPath)
             self.apiKey = key
-            self.userId = uid.isEmpty ? nil : uid
             self.baseURL = url
             self.needsSetup = false
             self.lastError = nil
@@ -308,36 +286,30 @@ final class UsageStore: ObservableObject {
 
     func startPolling() {
         Task {
-            await refreshOverview()
-            await refreshInsights()
+            await refreshOverview() // includes telemetry (today + insights)
         }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
             Task { @MainActor in
                 await self.refreshOverview()
-                await self.refreshInsights()
             }
         }
     }
 
     func openSetup() {
         setupKey = apiKey ?? ""
-        setupUserId = userId ?? ""
         setupURL = baseURL?.absoluteString ?? ""
         needsSetup = true
     }
 
     private func fetchActivity(apiKey: String, baseURL: URL) async {
-        let start = Self.apiDateFmt.string(from: rangeStart)
-        let end = Self.apiDateFmt.string(from: rangeEnd)
+        let (start, end) = UsageDates.apiWindow(start: rangeStart, end: rangeEnd)
 
         var comps = URLComponents(url: baseURL.appendingPathComponent("user/daily/activity"), resolvingAgainstBaseURL: false)!
-        var items = [
+        comps.queryItems = [
             URLQueryItem(name: "start_date", value: start),
             URLQueryItem(name: "end_date", value: end),
         ]
-        if let userId { items.append(URLQueryItem(name: "user_id", value: userId)) }
-        comps.queryItems = items
 
         var req = URLRequest(url: comps.url!)
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -359,14 +331,6 @@ final class UsageStore: ObservableObject {
                 ?? decoded.results.reduce(0) { $0 + $1.metrics.api_requests }
             rangeTokens = decoded.results.reduce(0) { $0 + $1.metrics.total_tokens }
 
-            let todayStr = Self.apiDateFmt.string(from: Date())
-            if let today = decoded.results.first(where: { $0.date == todayStr }) {
-                todaySpend = today.metrics.spend
-                todayTokens = today.metrics.total_tokens
-                todayRequests = today.metrics.api_requests
-            } else {
-                todaySpend = 0; todayTokens = 0; todayRequests = 0
-            }
             lastError = nil
             lastFetch = Date()
         } catch {
@@ -376,34 +340,76 @@ final class UsageStore: ObservableObject {
 
     private func fetchTelemetry(apiKey: String) async {
         guard let baseURL else { return }
-        var comps = URLComponents(url: baseURL.appendingPathComponent("spend/logs/v2"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [
-            URLQueryItem(name: "start_date", value: Self.apiDateFmt.string(from: rangeStart)),
-            URLQueryItem(name: "end_date", value: Self.apiDateFmt.string(from: rangeEnd)),
-            URLQueryItem(name: "page", value: "1"),
-            URLQueryItem(name: "page_size", value: "1000"),
-        ]
-        if let userId {
-            comps.queryItems?.append(URLQueryItem(name: "user_id", value: userId))
-        }
-        var r = URLRequest(url: comps.url!)
-        r.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        r.timeoutInterval = 15
+        let (start, end) = UsageDates.apiWindow(start: rangeStart, end: rangeEnd)
+        let dayStart = UsageDates.localCal.startOfDay(for: Date())
+        var allLogs: [SpendLogEntry] = []
+        var totalInRange = 0
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: r)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let decoded = try JSONDecoder().decode(SpendLogResponse.self, from: data)
-            let logs = decoded.data ?? []
-            // Sample cap: API returns 1000 max per page. If total > sample, flag it.
-            telemetry = Self.computeTelemetry(from: logs)
-            telemetry.totalInRange = decoded.total ?? logs.count
-            telemetry.wasCapped = (telemetry.totalInRange > logs.count)
+            // Page (newest-first) until the oldest log precedes the local day start,
+            // so "Today" is complete even on >1000-request days.
+            // shortcut: 20 pages = 20k logs; today is partial beyond that.
+            // Telemetry stats use page 1 as a sample (wasCapped flags the rest).
+            for page in 1...20 {
+                var comps = URLComponents(url: baseURL.appendingPathComponent("spend/logs/v2"), resolvingAgainstBaseURL: false)!
+                comps.queryItems = [
+                    URLQueryItem(name: "start_date", value: start),
+                    URLQueryItem(name: "end_date", value: end),
+                    URLQueryItem(name: "page", value: "\(page)"),
+                    URLQueryItem(name: "page_size", value: "1000"),
+                ]
+                var r = URLRequest(url: comps.url!)
+                r.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                r.timeoutInterval = 15
+
+                let (data, response) = try await URLSession.shared.data(for: r)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+                let decoded = try JSONDecoder().decode(SpendLogResponse.self, from: data)
+                let logs = decoded.data ?? []
+                if page == 1 {
+                    telemetry = Self.computeTelemetry(from: logs)
+                    totalInRange = decoded.total ?? logs.count
+                }
+                allLogs.append(contentsOf: logs)
+                guard logs.count == 1000,
+                      let oldest = logs.last?.startTime,
+                      let oldestDate = Self.isoFrac.date(from: oldest) ?? Self.isoNoFrac.date(from: oldest),
+                      oldestDate >= dayStart else { break }
+            }
+
+            telemetry.totalInRange = totalInRange
+            telemetry.wasCapped = totalInRange > telemetry.sampleSize
+
+            // "Today" from per-request logs grouped by local day — the daily/activity
+            // endpoint only buckets by UTC day, which is off by the tz offset.
+            let today = Self.computeToday(from: allLogs)
+            todaySpend = today.spend
+            todayTokens = today.tokens
+            todayRequests = today.requests
+            todayModelSpend = today.byModel
+
             NSLog("LLMUsage telemetry: %d/%d logs, %d errors, %d cache tokens",
-                  logs.count, telemetry.totalInRange, telemetry.errorCount, telemetry.cacheTokensSaved)
+                  allLogs.count, telemetry.totalInRange, telemetry.errorCount, telemetry.cacheTokensSaved)
         } catch {
             NSLog("LLMUsage telemetry fetch error: %@", error.localizedDescription)
         }
+    }
+
+    private static func computeToday(from logs: [SpendLogEntry]) -> (spend: Double, tokens: Int, requests: Int, byModel: [String: Double]) {
+        let todayKey = UsageDates.localDayFmt.string(from: Date())
+        var spend = 0.0, tokens = 0, requests = 0
+        var byModel: [String: Double] = [:]
+        for log in logs {
+            guard let s = log.startTime,
+                  let d = isoFrac.date(from: s) ?? isoNoFrac.date(from: s),
+                  UsageDates.localDayFmt.string(from: d) == todayKey else { continue }
+            let v = log.spend ?? 0
+            spend += v
+            tokens += log.total_tokens ?? log.metadata?.usage_object?.total_tokens ?? 0
+            requests += 1
+            if let m = log.model { byModel[m, default: 0] += v }
+        }
+        return (spend, tokens, requests, byModel)
     }
 
     private static func computeTelemetry(from logs: [SpendLogEntry]) -> Telemetry {
@@ -413,18 +419,14 @@ final class UsageStore: ObservableObject {
         // Latency buckets by model.
         var latencies: [String: [Double]] = [:]
         var errorsByModel: [String: Int] = [:]
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoNoFrac = ISO8601DateFormatter()
-        isoNoFrac.formatOptions = [.withInternetDateTime]
 
         for log in logs {
             let model = log.model ?? "unknown"
 
             // Latency.
             if let s = log.startTime, let e = log.endTime,
-               let sd = iso.date(from: s) ?? isoNoFrac.date(from: s),
-               let ed = iso.date(from: e) ?? isoNoFrac.date(from: e) {
+               let sd = isoFrac.date(from: s) ?? isoNoFrac.date(from: s),
+               let ed = isoFrac.date(from: e) ?? isoNoFrac.date(from: e) {
                 let ms = ed.timeIntervalSince(sd) * 1000
                 if ms >= 0 && ms < 600_000 { // ignore >10min as outliers
                     latencies[model, default: []].append(ms)
@@ -476,10 +478,7 @@ final class UsageStore: ObservableObject {
 
     private func fetchBudget(apiKey: String) async {
         guard let baseURL else { return }
-        var comps = URLComponents(url: baseURL.appendingPathComponent("user/info"), resolvingAgainstBaseURL: false)!
-        if let userId {
-            comps.queryItems = [URLQueryItem(name: "user_id", value: userId)]
-        }
+        let comps = URLComponents(url: baseURL.appendingPathComponent("user/info"), resolvingAgainstBaseURL: false)!
         var r = URLRequest(url: comps.url!)
         r.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         r.timeoutInterval = 10
@@ -490,8 +489,7 @@ final class UsageStore: ObservableObject {
                 return
             }
             let decoded = try JSONDecoder().decode(UserInfoResponse.self, from: data)
-            // No auto-adopt: the gateway's /user/info returns a per-key user that covers only a
-            // slice of traffic; without an explicit user_id the app shows full gateway stats.
+            // /user/info returns this key's own user — its spend and budget.
             budgetMax = decoded.user_info.max_budget
             budgetSpend = decoded.user_info.spend
             budgetDuration = decoded.user_info.budget_duration
@@ -540,10 +538,6 @@ final class UsageStore: ObservableObject {
     }
 
     var topModelsToday: [(name: String, spend: Double)] {
-        guard let today = dailyBreakdown.first else { return [] }
-        let models = today.breakdown?.models ?? [:]
-        let pairs: [(String, Double)] = models.map { ($0.key, $0.value.metrics.spend) }
-        let sorted = pairs.sorted { $0.1 > $1.1 }
-        return Array(sorted.prefix(3))
+        Array(todayModelSpend.sorted { $0.value > $1.value }.prefix(3).map { (name: $0.key, spend: $0.value) })
     }
 }

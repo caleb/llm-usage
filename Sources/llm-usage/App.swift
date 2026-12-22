@@ -72,12 +72,6 @@ struct SetupView: View {
                     .textFieldStyle(.roundedBorder)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Your user_id (optional — scopes to your spend)").font(.caption2).foregroundStyle(.secondary)
-                TextField("e.g. 6647xxxxxxxxxxxx", text: $store.setupUserId)
-                    .textFieldStyle(.roundedBorder)
-            }
-
             if let err = store.lastError {
                 Text("⚠︎ \(err)").font(.caption).foregroundStyle(.red)
             }

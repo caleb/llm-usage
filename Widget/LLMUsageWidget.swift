@@ -20,18 +20,34 @@ struct ActivityResponse: Codable {
     let results: [DailyActivity]
 }
 
+struct WidgetLog: Codable {
+    let spend: Double?
+    let startTime: String?
+}
+
+struct WidgetLogsResponse: Codable {
+    let data: [WidgetLog]?
+}
+
 // MARK: - Timeline
 
 struct UsageEntry: TimelineEntry {
     let date: Date
-    let todaySpend: Double
-    let weekSpend: Double
-    let weekTokens: Int
-    let weekRequests: Int
-    let lastError: String?
+    var todaySpend: Double
+    var weekSpend: Double
+    var weekTokens: Int
+    var weekRequests: Int
+    var lastError: String?
 }
 
 struct UsageProvider: TimelineProvider {
+    private static let utcDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "UTC")
+        return f
+    }()
+
     func placeholder(in context: Context) -> UsageEntry {
         UsageEntry(date: .now, todaySpend: 0, weekSpend: 0, weekTokens: 0, weekRequests: 0, lastError: nil)
     }
@@ -50,25 +66,17 @@ struct UsageProvider: TimelineProvider {
     private func loadEntry() -> UsageEntry {
         let keyPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".llm-usage-key")
-        let userPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".llm-usage-user")
-        guard let key = try? String(contentsOf: keyPath, encoding: .utf8)?
+        guard let key = try? String(contentsOf: keyPath, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
             return UsageEntry(date: .now, todaySpend: 0, weekSpend: 0,
                               weekTokens: 0, weekRequests: 0,
                               lastError: "no key at ~/.llm-usage-key")
         }
-        let userId = (try? String(contentsOf: userPath, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let cal = Calendar(identifier: .iso8601)
+        let cal = Calendar(identifier: .iso8601) // local tz
         let now = Date()
         let weekStart = cal.date(from: cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)) ?? now
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = TimeZone(identifier: "UTC")
-        let start = f.string(from: weekStart)
-        let end = f.string(from: now)
+        let start = Self.utcDay.string(from: weekStart)
+        let end = Self.utcDay.string(from: now)
 
         // Gateway URL: read from ~/.llm-usage-config — no default, user must configure.
         let configPath = FileManager.default.homeDirectoryForCurrentUser
@@ -85,45 +93,91 @@ struct UsageProvider: TimelineProvider {
                               lastError: "invalid ~/.llm-usage-config")
         }
 
-        var comps = URLComponents(string: "\(baseURL)/user/daily/activity")!
-        var items = [
-            URLQueryItem(name: "start_date", value: start),
-            URLQueryItem(name: "end_date", value: end),
-        ]
-        if let userId, !userId.isEmpty {
-            items.append(URLQueryItem(name: "user_id", value: userId))
-        }
-        comps.queryItems = items
+        return Self.fetchEntry(baseURL: baseURL, key: key,
+                               start: start, end: end, now: now, cal: cal)
+    }
 
-        var req = URLRequest(url: comps.url!)
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = 10
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-
-        let sema = DispatchSemaphore(value: 0)
+    /// Week totals from /user/daily/activity + today's spend from /spend/logs/v2
+    /// (per-request timestamps grouped by the user's local day — the activity
+    /// endpoint only buckets by UTC day).
+    private static func fetchEntry(baseURL: String, key: String,
+                                   start: String, end: String, now: Date, cal: Calendar) -> UsageEntry {
         var entry = UsageEntry(date: .now, todaySpend: 0, weekSpend: 0,
                                weekTokens: 0, weekRequests: 0, lastError: nil)
-        URLSession.shared.dataTask(with: req) { data, _, err in
-            defer { sema.signal() }
-            if let err {
-                entry.lastError = err.localizedDescription
+
+        func get(_ path: String, _ items: [URLQueryItem], _ decode: (Data) -> Void) {
+            var comps = URLComponents(string: "\(baseURL)\(path)")!
+            comps.queryItems = items
+            var req = URLRequest(url: comps.url!)
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            req.timeoutInterval = 8
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let sema = DispatchSemaphore(value: 0)
+            var data: Data?
+            URLSession.shared.dataTask(with: req) { d, _, _ in
+                data = d
+                sema.signal()
+            }.resume()
+            guard sema.wait(timeout: .now() + 10) == .success, let data else {
+                entry.lastError = "fetch failed"
                 return
             }
-            guard let data,
-                  let decoded = try? JSONDecoder().decode(ActivityResponse.self, from: data) else {
+            decode(data)
+        }
+
+        let weekItems = [URLQueryItem(name: "start_date", value: start),
+                         URLQueryItem(name: "end_date", value: end)]
+        get("/user/daily/activity", weekItems) { data in
+            guard let decoded = try? JSONDecoder().decode(ActivityResponse.self, from: data) else {
                 entry.lastError = "decode failed"
                 return
             }
-            let weekSpend = decoded.results.reduce(0) { $0 + $1.metrics.spend }
-            let weekTokens = decoded.results.reduce(0) { $0 + $1.metrics.total_tokens }
-            let weekRequests = decoded.results.reduce(0) { $0 + $1.metrics.api_requests }
-            let todayStr = f.string(from: now)
-            let todaySpend = decoded.results.first(where: { $0.date == todayStr })?.metrics.spend ?? 0
-            entry = UsageEntry(date: .now, todaySpend: todaySpend, weekSpend: weekSpend,
-                               weekTokens: weekTokens, weekRequests: weekRequests, lastError: nil)
-        }.resume()
-        _ = sema.wait(timeout: .now() + 12)
+            entry.weekSpend = decoded.results.reduce(0) { $0 + $1.metrics.spend }
+            entry.weekTokens = decoded.results.reduce(0) { $0 + $1.metrics.total_tokens }
+            entry.weekRequests = decoded.results.reduce(0) { $0 + $1.metrics.api_requests }
+        }
+
+        // Page (newest-first) until the oldest log precedes the local day start,
+        // so "Today" is complete even on >1000-request days.
+        // shortcut: 20 pages = 20k logs; today is partial beyond that.
+        let localDay = DateFormatter()
+        localDay.dateFormat = "yyyy-MM-dd" // user's local tz
+        let todayKey = localDay.string(from: now)
+        let dayStart = cal.startOfDay(for: now)
+        var page = 1
+        var done = false
+        while !done && page <= 20 {
+            var count = 0
+            let todayItems = [URLQueryItem(name: "start_date", value: utcDay.string(from: dayStart)),
+                              URLQueryItem(name: "end_date", value: utcDay.string(from: now)),
+                              URLQueryItem(name: "page", value: "\(page)"),
+                              URLQueryItem(name: "page_size", value: "1000")]
+            get("/spend/logs/v2", todayItems) { data in
+                guard let decoded = try? JSONDecoder().decode(WidgetLogsResponse.self, from: data) else { return }
+                let logs = decoded.data ?? []
+                count = logs.count
+                for log in logs {
+                    guard let s = log.startTime, let d = Self.logDate(s),
+                          localDay.string(from: d) == todayKey else { continue }
+                    entry.todaySpend += log.spend ?? 0
+                }
+                if let s = logs.last?.startTime, let d = Self.logDate(s) {
+                    done = d < dayStart
+                }
+            }
+            done = done || count < 1000
+            page += 1
+        }
+
         return entry
+    }
+
+    private static func logDate(_ s: String) -> Date? {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return frac.date(from: s) ?? plain.date(from: s)
     }
 }
 
